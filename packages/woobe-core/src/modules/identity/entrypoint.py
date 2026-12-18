@@ -1,0 +1,35 @@
+from modules.identity.composition.public_api import UpdateWorkspaceInput
+from modules.identity.composition.public_api import (
+    build_authority_service,
+    AuthenticationService,
+    CreateWorkspaceInput,
+    InstanceService,
+    build_access_token_codec,
+    build_authentication_service,
+    build_instance_service,
+    build_workspace_access_service,
+    LoginInput,
+    MemberRole,
+    RegisterInput,
+    get_user_composer,
+    get_workspace_composer,
+    update_workspace_composer,
+)
+
+__all__ = [
+    "UpdateWorkspaceInput",
+    "build_authority_service",
+    "AuthenticationService",
+    "CreateWorkspaceInput",
+    "InstanceService",
+    "build_access_token_codec",
+    "build_authentication_service",
+    "build_instance_service",
+    "build_workspace_access_service",
+    "LoginInput",
+    "MemberRole",
+    "RegisterInput",
+    "get_user_composer",
+    "get_workspace_composer",
+    "update_workspace_composer",
+]

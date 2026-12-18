@@ -1,0 +1,614 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID, NAMESPACE_URL, uuid5
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from modules.network.application.runtime import NetworkVersionSnapshot
+from modules.network.infra.database.models import (
+    NetworkAgentContextModel,
+    NetworkExecutionEventModel,
+    NetworkExecutionModel,
+    NetworkInvocationModel,
+    NetworkMessageModel,
+)
+from modules.network.infra.database.repositories import NetworkRuntimeRepository
+from modules.network.infra.runtime.agent_artifacts import (
+    AgentInvocationArtifact,
+    AgentInvocationArtifactMaterializer,
+)
+
+
+def _uuid(value: Any) -> UUID | None:
+    if value in {None, ""}:
+        return None
+    return value if isinstance(value, UUID) else UUID(str(value))
+
+
+def _datetime(value: Any, *, fallback: datetime) -> datetime:
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return fallback
+
+
+def _invocation_failure(
+    item: dict[str, Any],
+    *,
+    terminal_failure_code: str | None,
+    terminal_failure_detail: str | None,
+    terminal_failure_message: str | None,
+) -> dict[str, Any]:
+    raw = item.get("failure")
+    if isinstance(raw, dict):
+        failure = dict(raw)
+    else:
+        detail = (
+            str(item.get("error") or "").strip()
+            or str(terminal_failure_detail or "").strip()
+            or "Agent invocation failed"
+        )
+        code = terminal_failure_code or "network_agent_failure"
+        failure = {
+            "code": code,
+            "stage": "network_runtime",
+            "message": (
+                str(terminal_failure_message or "").strip()
+                or "The Agent Run failed before producing a valid result."
+            ),
+            "retryable": False,
+            "internal_detail": detail,
+        }
+
+    failure.setdefault("code", terminal_failure_code or "network_agent_failure")
+    failure.setdefault("stage", "network_runtime")
+    failure.setdefault(
+        "message",
+        str(terminal_failure_message or "").strip()
+        or "The Agent Run failed before producing a valid result.",
+    )
+    failure.setdefault("retryable", False)
+    failure.setdefault(
+        "internal_detail",
+        str(item.get("error") or "").strip()
+        or str(terminal_failure_detail or "").strip()
+        or str(failure.get("message") or "").strip()
+        or "Agent invocation failed",
+    )
+    return failure
+
+
+class NetworkRuntimeFinalizer:
+    """Materialize one complete Network execution in one PostgreSQL transaction."""
+
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        agent_artifact_materializer: AgentInvocationArtifactMaterializer | None = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._agent_artifact_materializer = agent_artifact_materializer
+
+    @staticmethod
+    def _environment(version: NetworkVersionSnapshot | None) -> str:
+        if version is None:
+            return "draft"
+        return "production" if version.kind == "release" else "staging"
+
+    @staticmethod
+    def _bindings(
+        version: NetworkVersionSnapshot | None,
+        execution: NetworkExecutionModel,
+    ) -> dict[str, Any]:
+        value = (
+            version.resolved_bindings
+            if version is not None
+            else execution.resolved_bindings_snapshot
+        )
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _binding_source(environment: str, binding: dict[str, Any]) -> str:
+        source = binding.get("binding_source")
+        if source in {"draft", "staging", "release"}:
+            return str(source)
+        if environment == "draft":
+            return "draft"
+        return "release" if environment == "production" else "staging"
+
+    async def finalize(
+        self,
+        *,
+        execution_id: UUID,
+        version: NetworkVersionSnapshot | None,
+        invocation_states: list[dict[str, Any]],
+        terminal_status: str,
+        output: str | None,
+        trace_id: UUID | None,
+        failure_code: str | None = None,
+        failure_detail: str | None = None,
+        failure_message: str | None = None,
+        partial_result_available: bool = False,
+        uncertain: bool = False,
+        streamed_output: bool = False,
+    ) -> bool:
+        now = datetime.now(timezone.utc)
+        async with self._session_factory() as session, session.begin():
+            execution = await session.scalar(
+                select(NetworkExecutionModel)
+                .where(NetworkExecutionModel.id == execution_id)
+                .with_for_update()
+            )
+            if execution is None:
+                return False
+            if execution.status in {"completed", "failed", "cancelled", "uncertain"}:
+                return True
+
+            if execution.started_at is None:
+                invocation_starts = [
+                    _datetime(item.get("started_at"), fallback=now)
+                    for item in invocation_states
+                    if item.get("started_at")
+                ]
+                execution.started_at = (
+                    min(invocation_starts)
+                    if invocation_starts
+                    else execution.created_at or now
+                )
+
+            environment = self._environment(version)
+            bindings = self._bindings(version, execution)
+            repository = NetworkRuntimeRepository(session)
+            durable_invocation_events: list[
+                tuple[datetime, int, str, dict[str, Any], dict[str, Any]]
+            ] = []
+
+            for item in invocation_states:
+                invocation_id = _uuid(item.get("id"))
+                agent_id = _uuid(item.get("agent_id"))
+                node_id = _uuid(item.get("node_id"))
+                if invocation_id is None or agent_id is None or node_id is None:
+                    continue
+                parent_id = _uuid(item.get("parent_invocation_id"))
+                # Failed/cancelled invocations can terminate before Agent preparation.
+                # Preserve a stable isolated Session even for those child Runs.
+                session_id = _uuid(item.get("agent_session_id")) or uuid5(
+                    NAMESPACE_URL, f"woobe:network-invocation-session:{invocation_id}",
+                )
+                invocation_trace_id = _uuid(item.get("trace_id"))
+                hot_status = str(item.get("status") or "failed")
+                if hot_status == "completed":
+                    status = "completed"
+                elif hot_status == "cancelled" or (
+                    terminal_status == "cancelled" and hot_status == "running"
+                ):
+                    status = "cancelled"
+                else:
+                    status = "failed"
+                failure = (
+                    _invocation_failure(
+                        item,
+                        terminal_failure_code=failure_code,
+                        terminal_failure_detail=failure_detail,
+                        terminal_failure_message=failure_message,
+                    )
+                    if status == "failed"
+                    else None
+                )
+                binding = bindings.get(str(node_id))
+                binding = binding if isinstance(binding, dict) else {}
+                release_id = _uuid(binding.get("release_id"))
+                started_at = _datetime(item.get("started_at"), fallback=now)
+                completed_at = _datetime(item.get("completed_at"), fallback=now)
+                if completed_at < started_at:
+                    completed_at = started_at
+                execution_snapshot = {
+                    "network_execution_id": str(execution.id),
+                    "network_version_id": (
+                        str(execution.network_version_id)
+                        if execution.network_version_id
+                        else None
+                    ),
+                    "network_node_id": str(node_id),
+                    "network_binding": binding,
+                }
+                usage = item.get("usage") if isinstance(item.get("usage"), dict) else None
+                diagnostics = (
+                    item.get("diagnostics")
+                    if isinstance(item.get("diagnostics"), dict)
+                    else None
+                )
+                llm_calls = (
+                    item.get("llm_calls")
+                    if isinstance(item.get("llm_calls"), list)
+                    else []
+                )
+                tool_calls = (
+                    item.get("tool_calls")
+                    if isinstance(item.get("tool_calls"), list)
+                    else []
+                )
+                sources = (
+                    item.get("sources")
+                    if isinstance(item.get("sources"), list)
+                    else []
+                )
+                execution_events = (
+                    item.get("execution_events")
+                    if isinstance(item.get("execution_events"), list)
+                    else []
+                )
+                result_payload = {
+                    "answer": item.get("output_message"),
+                    "provider": item.get("provider"),
+                    "model": item.get("model"),
+                    "usage": usage,
+                    "diagnostics": diagnostics,
+                    "llm_calls": llm_calls,
+                    "tool_calls": tool_calls,
+                    "sources": sources,
+                    "parsed_output": item.get("parsed_output"),
+                    "output_parse_error": item.get("output_parse_error"),
+                    "execution_events": execution_events,
+                    "timeline_complete": status == "completed" and bool(execution_events),
+                    "fallback_used": bool((diagnostics or {}).get("fallback_used")),
+                    "cost_status": (diagnostics or {}).get("cost_status"),
+                    "cost_usd": (usage or {}).get("cost_usd"),
+                    "cancelled": status == "cancelled",
+                    "partial": status != "completed" and bool(item.get("output_message")),
+                    "failure": failure,
+                }
+
+                if self._agent_artifact_materializer is not None:
+                    await self._agent_artifact_materializer.materialize(
+                        session,
+                        AgentInvocationArtifact(
+                            invocation_id=invocation_id,
+                            project_id=execution.project_id,
+                            agent_id=agent_id,
+                            session_id=session_id,
+                            release_id=release_id,
+                            parent_run_id=parent_id,
+                            trace_id=invocation_trace_id,
+                            network_execution_id=execution.id,
+                            environment=environment,
+                            status=status,
+                            input_message=str(item.get("input_message") or ""),
+                            output_message=(
+                                str(item.get("output_message"))
+                                if item.get("output_message") is not None
+                                else None
+                            ),
+                            execution_snapshot=execution_snapshot,
+                            usage=usage,
+                            result=result_payload,
+                            failure=failure,
+                            diagnostics=diagnostics,
+                            llm_calls=llm_calls,
+                            tool_calls=tool_calls,
+                            sources=sources,
+                            parsed_output=item.get("parsed_output"),
+                            output_parse_error=(
+                                str(item.get("output_parse_error"))
+                                if item.get("output_parse_error") is not None
+                                else None
+                            ),
+                            started_at=started_at,
+                            completed_at=completed_at,
+                        ),
+                    )
+
+                invocation = await session.get(NetworkInvocationModel, invocation_id)
+                if invocation is None:
+                    invocation = NetworkInvocationModel(
+                        id=invocation_id,
+                        network_execution_id=execution.id,
+                        network_session_id=execution.network_session_id,
+                        parent_invocation_id=parent_id,
+                        node_id=node_id,
+                        agent_id=agent_id,
+                        agent_session_id=session_id,
+                        trace_id=invocation_trace_id,
+                        depth=int(item.get("depth") or 0),
+                        status=status,
+                        input_message=str(item.get("input_message") or ""),
+                        output_message=item.get("output_message"),
+                        error=(
+                            None
+                            if failure is None
+                            else str(
+                                failure.get("internal_detail")
+                                or failure.get("message")
+                                or "Agent invocation failed"
+                            )
+                        ),
+                    )
+                    if hasattr(invocation, "parsed_output"):
+                        setattr(invocation, "parsed_output", item.get("parsed_output"))
+                    if hasattr(invocation, "output_parse_error"):
+                        setattr(
+                            invocation,
+                            "output_parse_error",
+                            item.get("output_parse_error"),
+                        )
+                    session.add(invocation)
+
+                source = self._binding_source(environment, binding)
+                version_label = (
+                    f"r{execution.draft_revision}"
+                    if environment == "draft"
+                    else binding.get("release_version")
+                )
+                context_state = str(
+                    item.get("context_state")
+                    or ("created" if item.get("persist_context") else "stateless")
+                )
+                durable_invocation_events.append(
+                    (
+                        started_at,
+                        0,
+                        "agent_invocation_started",
+                        {
+                            "agent_run_id": str(invocation_id),
+                            "provider": item.get("provider"),
+                            "model": item.get("model"),
+                            "session_mode": binding.get("session_mode"),
+                            "agent_session_id": str(session_id) if session_id else None,
+                            "context_state": context_state,
+                            "previous_invocation_count": int(
+                                item.get("previous_invocation_count") or 0
+                            ),
+                            "source": source,
+                            "version": version_label,
+                            "started_at": started_at.isoformat(),
+                        },
+                        {
+                            "id": invocation_id,
+                            "parent_id": parent_id,
+                            "node_id": node_id,
+                            "agent_id": agent_id,
+                            "depth": int(item.get("depth") or 0),
+                        },
+                    )
+                )
+                if status == "completed":
+                    terminal_event_type = "agent_invocation_completed"
+                elif status == "cancelled":
+                    terminal_event_type = "agent_invocation_cancelled"
+                else:
+                    terminal_event_type = "agent_invocation_failed"
+
+                if status in {"completed", "cancelled"}:
+                    terminal_payload = {
+                        "trace_id": (
+                            str(invocation_trace_id) if invocation_trace_id else None
+                        ),
+                        "agent_session_id": str(session_id) if session_id else None,
+                        "provider": item.get("provider"),
+                        "model": item.get("model"),
+                        "usage": usage,
+                        "diagnostics": diagnostics,
+                        "tool_calls": tool_calls,
+                        "sources": sources,
+                        "parsed_output": item.get("parsed_output"),
+                        "output_parse_error": item.get("output_parse_error"),
+                        "execution_events": execution_events,
+                        "timeline_complete": status == "completed" and bool(execution_events),
+                        "output": item.get("output_message"),
+                        "cancelled": status == "cancelled",
+                        "partial": status == "cancelled" and bool(item.get("output_message")),
+                        "started_at": started_at.isoformat(),
+                        "completed_at": completed_at.isoformat(),
+                    }
+                else:
+                    assert failure is not None
+                    terminal_payload = {
+                        "code": str(failure.get("code") or "network_agent_failure"),
+                        "stage": str(failure.get("stage") or "network_runtime"),
+                        "message": str(
+                            failure.get("message") or "Agent invocation failed"
+                        ),
+                        "retryable": failure.get("retryable") is True,
+                        "phase": failure.get("phase"),
+                        "call_index": failure.get("call_index"),
+                        "upstream_status": failure.get("upstream_status"),
+                        "upstream_error_code": failure.get("upstream_error_code"),
+                        "partial_result_available": (
+                            failure.get("partial_result_available") is True
+                        ),
+                        "trace_id": (
+                            failure.get("trace_id")
+                            or (
+                                str(invocation_trace_id)
+                                if invocation_trace_id
+                                else None
+                            )
+                        ),
+                        "agent_session_id": str(session_id) if session_id else None,
+                        "cause_invocation_id": (
+                            failure.get("cause_invocation_id")
+                            or str(invocation_id)
+                        ),
+                        "cause_node_id": (
+                            failure.get("cause_node_id") or str(node_id)
+                        ),
+                        "cause_agent_id": (
+                            failure.get("cause_agent_id") or str(agent_id)
+                        ),
+                        "started_at": started_at.isoformat(),
+                        "completed_at": completed_at.isoformat(),
+                    }
+                terminal_payload["agent_run_id"] = str(invocation_id)
+                durable_invocation_events.append(
+                    (
+                        completed_at,
+                        1,
+                        terminal_event_type,
+                        terminal_payload,
+                        {
+                            "id": invocation_id,
+                            "parent_id": parent_id,
+                            "node_id": node_id,
+                            "agent_id": agent_id,
+                            "depth": int(item.get("depth") or 0),
+                        },
+                    )
+                )
+
+                # Stateful continuity is committed only by successful Agent Runs.
+                # Failed/cancelled sessions remain evidence but never become the
+                # next NetworkAgentContext pointer.
+                if (
+                    status == "completed"
+                    and item.get("persist_context")
+                    and session_id is not None
+                ):
+                    context = await session.scalar(
+                        select(NetworkAgentContextModel).where(
+                            NetworkAgentContextModel.network_session_id
+                            == execution.network_session_id,
+                            NetworkAgentContextModel.network_node_id == node_id,
+                        )
+                    )
+                    if context is None:
+                        session.add(
+                            NetworkAgentContextModel(
+                                network_session_id=execution.network_session_id,
+                                network_node_id=node_id,
+                                agent_id=agent_id,
+                                agent_session_id=session_id,
+                            )
+                        )
+                    else:
+                        context.agent_id = agent_id
+                        context.agent_session_id = session_id
+
+            for occurred_at, _, event_type, payload, identity in sorted(
+                durable_invocation_events,
+                key=lambda value: (value[0], value[1], str(value[4]["id"])),
+            ):
+                execution.last_event_sequence += 1
+                session.add(
+                    NetworkExecutionEventModel(
+                        network_execution_id=execution.id,
+                        network_session_id=execution.network_session_id,
+                        sequence=execution.last_event_sequence,
+                        event_type=event_type,
+                        invocation_id=identity["id"],
+                        parent_invocation_id=identity["parent_id"],
+                        node_id=identity["node_id"],
+                        agent_id=identity["agent_id"],
+                        depth=identity["depth"],
+                        payload=payload,
+                        created_at=occurred_at,
+                    )
+                )
+
+            if terminal_status == "completed":
+                await repository.mark_completed(
+                    execution,
+                    output=output or "",
+                    root_trace_id=trace_id,
+                )
+                if output and not streamed_output:
+                    await repository.append_event(
+                        execution,
+                        "token",
+                        {
+                            "content": output,
+                            "channel": "final",
+                            "visibility": "assistant",
+                        },
+                    )
+                await repository.append_event(
+                    execution,
+                    "execution_completed",
+                    {"trace_id": str(trace_id) if trace_id else None},
+                )
+            elif terminal_status == "cancelled":
+                execution.status = "cancelled"
+                execution.output_message = output or ""
+                execution.failure_code = None
+                execution.failure_detail = None
+                if trace_id is not None:
+                    execution.root_trace_id = trace_id
+                execution.completed_at = now
+                execution.lease_owner = None
+                execution.lease_expires_at = None
+                if output:
+                    session.add(
+                        NetworkMessageModel(
+                            network_session_id=execution.network_session_id,
+                            network_execution_id=execution.id,
+                            project_id=execution.project_id,
+                            role="assistant",
+                            content=output,
+                            data={
+                                "trace_id": str(trace_id) if trace_id else None,
+                                "cancelled": True,
+                                "partial": True,
+                            },
+                        )
+                    )
+                await repository.append_event(
+                    execution,
+                    "execution_cancelled",
+                    {
+                        "output": output or "",
+                        "trace_id": str(trace_id) if trace_id else None,
+                        "partial": bool(output),
+                        "cancelled": True,
+                    },
+                )
+            else:
+                await repository.mark_failed(
+                    execution,
+                    code=failure_code or "runtime_error",
+                    detail=failure_detail or "Network execution failed",
+                    root_trace_id=trace_id,
+                    uncertain=uncertain,
+                )
+                execution.output_message = output or ""
+                has_partial = partial_result_available or bool(output)
+                if output:
+                    session.add(
+                        NetworkMessageModel(
+                            network_session_id=execution.network_session_id,
+                            network_execution_id=execution.id,
+                            project_id=execution.project_id,
+                            role="assistant",
+                            content=output,
+                            data={
+                                "trace_id": str(trace_id) if trace_id else None,
+                                "failed": True,
+                                "partial": True,
+                                "failure_code": failure_code or "runtime_error",
+                            },
+                        )
+                    )
+                await repository.append_event(
+                    execution,
+                    "execution_failed",
+                    {
+                        "code": failure_code or "runtime_error",
+                        "message": (
+                            failure_message
+                            or "The Network Run failed before producing a complete result."
+                        ),
+                        "uncertain": uncertain,
+                        "trace_id": str(trace_id) if trace_id else None,
+                        "output": output or "",
+                        "partial": bool(output),
+                        "partial_result_available": has_partial,
+                    },
+                )
+            return True

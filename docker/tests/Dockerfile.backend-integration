@@ -1,0 +1,55 @@
+# syntax=docker/dockerfile:1.7
+
+ARG PYTHON_VERSION=3.14
+ARG UV_VERSION=0.11.21
+
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+FROM python:${PYTHON_VERSION}-slim
+
+# Trusted provenance acceptance verifies an actual clean Git checkout. Git is a
+# test harness dependency, not an application runtime dependency.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=uv /uv /uvx /usr/local/bin/
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
+    PATH="/opt/venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --all-groups --extra test --no-install-project
+
+COPY packages/woobe-core/pyproject.toml packages/woobe-core/pyproject.toml
+COPY packages/woobe-core/src/ packages/woobe-core/src/
+COPY packages/woobe-api/pyproject.toml packages/woobe-api/pyproject.toml
+COPY packages/woobe-api/src/ packages/woobe-api/src/
+COPY packages/woobe-workers/pyproject.toml packages/woobe-workers/pyproject.toml
+COPY packages/woobe-workers/src/ packages/woobe-workers/src/
+COPY tooling/woobe-testkit/pyproject.toml tooling/woobe-testkit/pyproject.toml
+COPY tooling/woobe-testkit/src/ tooling/woobe-testkit/src/
+COPY tooling/woobe-mock/pyproject.toml tooling/woobe-mock/pyproject.toml
+COPY tooling/woobe-mock/src/ tooling/woobe-mock/src/
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python /opt/venv/bin/python --no-deps \
+    --editable packages/woobe-core \
+    --editable packages/woobe-api \
+    --editable packages/woobe-workers \
+    --editable tooling/woobe-testkit \
+    --editable tooling/woobe-mock \
+    && uv pip check --python /opt/venv/bin/python
+
+COPY packages/woobe-core/alembic.ini packages/woobe-core/alembic.ini
+COPY packages/woobe-core/migrations/ packages/woobe-core/migrations/
+COPY specs/package/v1/ specs/package/v1/
+COPY specs/package/v2/ specs/package/v2/
+COPY tests/ tests/
+COPY scripts/ scripts/
+COPY pytest.ini ./
+
+CMD ["/bin/sh", "-c", "set -eu; mkdir -p /artifacts; alembic -c packages/woobe-core/alembic.ini upgrade head; python -m pytest -q tests/integration --junitxml=/artifacts/backend-integration.xml"]

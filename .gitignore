@@ -1,0 +1,48 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+web\node_modules
+*/node_modules
+
+# Test, type-check and coverage caches
+.pytest_cache/
+.ruff_cache/
+.pyright/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+.test-artifacts/
+.ci/
+# Reproducible local code-navigation graph and extractor caches.
+graphify-out/
+.serena/
+
+# Notebook, editor and operating-system artifacts
+.ipynb_checkpoints/
+*.log
+*.tmp
+*.bak
+*.swp
+.DS_Store
+Thumbs.db
+
+# Virtual environments
+.venv
+
+# Local upload storage
+/storage/uploads/
+
+# Deployment environment files
+.env*
+!.env.example
+
+# Local browser qualification evidence
+tests/e2e/test-results/
+tests/e2e/playwright-report/
+
+/tests/e2e/review-results/

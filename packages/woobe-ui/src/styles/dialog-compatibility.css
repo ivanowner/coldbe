@@ -1,0 +1,11 @@
+/* Shared layout contract for legacy split-workspace consumers. Typography is owned by primitives. */
+.dialog-scrollbars { container-type: inline-size; }
+@container (min-width: 48rem) {
+  .dialog-scrollbars > :last-child > .grid.h-full:has(> aside) { grid-template-columns: 13rem minmax(0,1fr); }
+}
+@container (max-width: 47.999rem) {
+  .dialog-scrollbars > :last-child > .grid.h-full:has(> aside) { grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(0,1fr); }
+  .dialog-scrollbars > :last-child > .grid.h-full:has(> aside) > aside { max-height: 17rem; border-right-width: 0; border-bottom: 1px solid rgb(var(--woobe-border)); }
+}
+.dialog-scrollbars > :last-child > .-m-6 { margin: -1.125rem; }
+@container (max-width: 53.999rem) { .woobe-dialog-body-workspace { @apply p-ui-panel-inset; } }
