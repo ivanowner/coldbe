@@ -1,0 +1,26 @@
+{
+  "name": "@woobe/node-webserver",
+  "version": "0.1.0-experimental",
+  "private": true,
+  "description": "Experimental localhost-only Node.js webserver. Single locked default port 7070, strict security, zero runtime dependencies.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "start:env": "node --env-file=.env src/index.js",
+    "dev": "node --watch src/index.js",
+    "signin": "node scripts/signin.js",
+    "test": "node --test"
+  },
+  "keywords": [
+    "woobe",
+    "webserver",
+    "experimental",
+    "localhost",
+    "security"
+  ],
+  "license": "SEE LICENSE IN ../.."
+}

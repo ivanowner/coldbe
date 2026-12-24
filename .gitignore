@@ -41,6 +41,14 @@ Thumbs.db
 .env*
 !.env.example
 
+# Local key material (replacement keysign kit — never commit)
+**/keys/
+*.pem
+*.key
+
+# Local webserver state (login secret store hash, machine ID)
+**/.state/
+
 # Local browser qualification evidence
 tests/e2e/test-results/
 tests/e2e/playwright-report/
