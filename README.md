@@ -49,6 +49,21 @@ Once startup finishes, open **http://localhost:8080** and register your account.
 
 These defaults are for an initial local run. For production configuration, unique secrets, TLS, backups and upgrades, see [self-hosting](docs/SELF_HOSTING.md).
 
+## Experimental Node webserver (localhost-only)
+
+There is also an **experimental, dependency-free Node.js webserver** under
+[`packages/woobe-node-webserver`](packages/woobe-node-webserver/README.md).
+It binds to loopback only and serves everything from a single locked default
+port — **7070** — with a strict security pipeline (Host-header allowlist,
+security headers, method allowlist, body cap, rate limiting). It uses pure
+`node:*` built-ins, so it needs no package registry access to install:
+
+```sh
+cd packages/woobe-node-webserver
+npm start                 # http://127.0.0.1:7070
+npm test                  # node --test suite
+```
+
 ## Build and run your first Agent
 
 With Woobe running, connect a supported model Provider using your credentials. The optional CLI steps below require the native [Woobe CLI](https://github.com/A1b3rt0M3rcad0/woobe-cli/releases/latest), or Node.js 22+ for npm installation.
